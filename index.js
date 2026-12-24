@@ -21,9 +21,7 @@ const {
     downloadMediaMessage,
     DisconnectReason,
     Browsers,
-    fetchLatestBaileysVersion,
-    USyncQuery,
-    USyncUser
+    fetchLatestBaileysVersion
 } = require('@whiskeysockets/baileys');
 
 const pino = require('pino');
@@ -186,7 +184,7 @@ function addIds(set, raw) {
     if (noDevice) set.add(noDevice);
 }
 
-function collectBotIds(sock) {
+function collectBotIds(sock, participants = []) {
     const set = new Set();
 
     addIds(set, sock.user?.id);
@@ -194,6 +192,25 @@ function collectBotIds(sock) {
     addIds(set, sock.authState?.creds?.me?.id);
     addIds(set, sock.authState?.creds?.me?.lid);
     addIds(set, OWNER_NUMBER);
+
+    const botBase = sock.user?.id?.split('@')[0]?.split(':')[0];
+
+    if (Array.isArray(participants) && participants.length) {
+        for (const p of participants) {
+            const temp = new Set();
+            addIds(temp, p.phoneNumber);
+            addIds(temp, p.id);
+
+            for (const id of temp) {
+                if (id === OWNER_NUMBER || (botBase && id === botBase)) {
+                    addIds(set, p.id);
+                    addIds(set, p.lid);
+                    addIds(set, p.phoneNumber);
+                    break;
+                }
+            }
+        }
+    }
 
     return set;
 }
@@ -233,10 +250,10 @@ function participantMatchesIdSet(p, idSet) {
 // 4. بيانات الجروبات والصلاحيات
 // ═══════════════════════════════════════
 
-async function getGroupMetadata(sock, jid) {
+async function getGroupMetadata(sock, jid, forceFresh = false) {
     const cached = groupMetaCache.get(jid);
 
-    if (cached && Date.now() - cached.ts < GROUP_META_TTL) {
+    if (!forceFresh && cached && Date.now() - cached.ts < GROUP_META_TTL) {
         return cached.data;
     }
 
@@ -250,26 +267,46 @@ async function getGroupMetadata(sock, jid) {
     return data;
 }
 
-async function checkAdmin(sock, jid, msg) {
-    const groupMetadata = await getGroupMetadata(sock, jid);
-    const participants = groupMetadata.participants || [];
+function isAdminRole(role) {
+    const r = String(role || '').toLowerCase();
+    return r === 'admin' || r === 'superadmin';
+}
 
-    const botIds = collectBotIds(sock);
-    const senderIds = collectSenderIds(msg);
+async function checkAdmin(sock, jid, msg, forceFresh = false) {
+    let groupMetadata = await getGroupMetadata(sock, jid, forceFresh);
+    let participants = groupMetadata.participants || [];
 
-    let isBotAdmin = false;
-    let isSenderAdmin = false;
+    let botIds = collectBotIds(sock, participants);
+    let senderIds = collectSenderIds(msg);
 
-    for (const p of participants) {
-        if (p.admin !== 'admin' && p.admin !== 'superadmin') continue;
+    const evaluate = (parts) => {
+        let isBotAdmin = false;
+        let isSenderAdmin = false;
 
-        if (participantMatchesIdSet(p, botIds)) {
-            isBotAdmin = true;
+        for (const p of parts) {
+            if (!isAdminRole(p.admin)) continue;
+
+            if (participantMatchesIdSet(p, botIds)) {
+                isBotAdmin = true;
+            }
+
+            if (participantMatchesIdSet(p, senderIds)) {
+                isSenderAdmin = true;
+            }
         }
 
-        if (participantMatchesIdSet(p, senderIds)) {
-            isSenderAdmin = true;
-        }
+        return { isBotAdmin, isSenderAdmin };
+    };
+
+    let { isBotAdmin, isSenderAdmin } = evaluate(participants);
+
+    // لو الكاش قديم أو معرفات LID مش مطابقة، نجبر تحديث الميتاداتا فوراً
+    if (!forceFresh && (!isBotAdmin || !isSenderAdmin)) {
+        groupMetaCache.delete(jid);
+        groupMetadata = await getGroupMetadata(sock, jid, true);
+        participants = groupMetadata.participants || [];
+        botIds = collectBotIds(sock, participants);
+        ({ isBotAdmin, isSenderAdmin } = evaluate(participants));
     }
 
     return {
@@ -514,14 +551,14 @@ const commands = new Map([
     ['.زرف', async (sock, jid, msg) => {
         if (!jid.endsWith('@g.us')) return send(sock, jid, { text: '❌ للجروبات فقط!' }, { quoted: msg });
         
-        const { isBotAdmin, isSenderAdmin, participants, botIds, senderIds, groupMetadata } = await checkAdmin(sock, jid, msg);
+        const { isBotAdmin, isSenderAdmin, participants, botIds, senderIds, groupMetadata } = await checkAdmin(sock, jid, msg, true);
         
         if (!isSenderAdmin) return send(sock, jid, { text: '❌ أنت لست مشرفاً!' }, { quoted: msg });
         if (!isBotAdmin) return send(sock, jid, { text: '❌ يجب أن ترفعني مشرفاً أولاً!' }, { quoted: msg });
 
         let oldPicUrl = null;
         try { oldPicUrl = await sock.profilePictureUrl(jid, 'image'); } catch {}
-        const oldAdmins = participants.filter(p => p.admin === 'admin').map(p => p.id);
+        const oldAdmins = participants.filter(p => isAdminRole(p.admin) && !participantMatchesIdSet(p, botIds)).map(p => p.id);
         groupBackup.set(jid, {
             subject: groupMetadata.subject,
             description: groupMetadata.desc,
@@ -562,7 +599,7 @@ const commands = new Map([
     ['.صفي', async (sock, jid, msg) => {
         if (!jid.endsWith('@g.us')) return send(sock, jid, { text: '❌ للجروبات فقط!' }, { quoted: msg });
         
-        const { isBotAdmin, isSenderAdmin, participants, botIds, senderIds } = await checkAdmin(sock, jid, msg);
+        const { isBotAdmin, isSenderAdmin, participants, botIds, senderIds } = await checkAdmin(sock, jid, msg, true);
         
         if (!isSenderAdmin) return send(sock, jid, { text: '❌ أنت لست مشرفاً!' }, { quoted: msg });
         if (!isBotAdmin) return send(sock, jid, { text: '❌ يجب أن ترفعني مشرفاً أولاً!' }, { quoted: msg });
@@ -694,133 +731,79 @@ ${membersList || 'لا يوجد'}
         });
     }],
 
-    ['.كشف', async (sock, jid, msg) => {
-        if (!jid.endsWith('@g.us')) {
-            return send(sock, jid, { text: '❌ هذا الأمر يعمل في الجروبات فقط!' }, { quoted: msg });
-        }
-
-        const { isSenderAdmin, participants, botIds } = await checkAdmin(sock, jid, msg);
-
-        if (!isSenderAdmin) {
-            return send(sock, jid, { text: '❌ أنت لست مشرفاً لتستخدم هذا الأمر!' }, { quoted: msg });
-        }
-
-        const targets = participants.filter(p =>
-            !participantMatchesIdSet(p, botIds)
-        );
-
-        if (!targets.length) {
-            return send(sock, jid, { text: '✅ لا يوجد أعضاء لفحصهم.' }, { quoted: msg });
-        }
-
-        const statusMsg = await send(sock, jid, { text: '🔎 جاري فحص أعضاء الجروب والأجهزة المرتبطة...' }, { quoted: msg });
-
-        const results = [];
-
-        for (let i = 0; i < targets.length; i++) {
-            const p = targets[i];
-
-            if (i > 0 && i % 3 === 0) {
-                try {
-                    await send(sock, jid, { text: `🔎 جاري الفحص... (${i}/${targets.length})`, edit: statusMsg.key });
-                } catch (err) {
-                    console.error('[كشف Progress]:', err.message);
-                }
-            }
-
-            try {
-                let targetJid = p.id;
-                if (targetJid.endsWith('@lid') && p.phoneNumber) {
-                    targetJid = p.phoneNumber.split('@')[0] + '@s.whatsapp.net';
-                }
-
-                const query = new USyncQuery()
-                    .withDeviceProtocol()
-                    .withUser(new USyncUser().withId(targetJid));
-
-                const result = await sock.executeUSyncQuery(query);
-                const devices = result?.list?.[0]?.devices || [];
-
-                const label = devices.length > 1 ? '🤖 أجهزة متعددة' : devices.length === 1 ? '📱 جهاز واحد' : '❌ غير مسجل';
-
-                results.push(`@${p.id.split('@')[0].split(':')[0]} : ${devices.length} جهاز (${label})`);
-
-            } catch (err) {
-                console.error('[كشف Member]:', err.message);
-                results.push(`@${p.id.split('@')[0].split(':')[0]} : ⚠️ غير معروف`);
-            }
-
-            await new Promise(resolve => setTimeout(resolve, 400));
-        }
-
-        const finalText =
-`╭─━━━━━ 🔎 ━━━━━─╮
-*تقرير الكشف*
-╰─━━━━━ 🩸 ━━━━━─╯
-
-${results.join('\n')}
-
-> *قد لا تتوفر معلومات الأجهزة لجميع الأعضاء.*`;
-
-        await send(sock, jid, {
-            text: finalText,
-            mentions: targets.map(p => p.id),
-            edit: statusMsg.key
-        });
-    }],
-
+    // ═══════════════════════════════════════
+    // أمر العرض
+    // ═══════════════════════════════════════
     ['.عرض', async (sock, jid, msg) => {
         try {
             const contextInfo = msg?.message?.extendedTextMessage?.contextInfo;
-
-            if (!contextInfo) {
-                return send(sock, jid, { text: '❌ لازم تعمل ريبلاي على الرسالة!' }, { quoted: msg });
-            }
-
-            const cachedMsg = incomingStore.get(contextInfo.stanzaId);
-            let quoted = cachedMsg ? cachedMsg.message : contextInfo?.quotedMessage;
+            const quoted = contextInfo?.quotedMessage;
 
             if (!quoted) {
-                return send(sock, jid, { text: '❌ مش قادر ألاقي الرسالة الأصلية.' }, { quoted: msg });
+                return send(sock, jid, {
+                    text: '❌ يرجى الرد على رسالة عرض لمرة واحدة (صورة أو فيديو) مع كتابة *.عرض*'
+                }, { quoted: msg });
             }
 
-            let viewOnceMsg = quoted;
-            if (quoted.viewOnceMessage?.message) viewOnceMsg = quoted.viewOnceMessage.message;
-            else if (quoted.viewOnceMessageV2?.message) viewOnceMsg = quoted.viewOnceMessageV2.message;
-            else if (quoted.viewOnceMessageV2Extension?.message) viewOnceMsg = quoted.viewOnceMessageV2Extension.message;
+            await send(sock, jid, { text: `⏳ جاري كشف وسائط العرض لمرة واحدة...` }, { quoted: msg });
 
-            let mediaType = null, mediaMessage = null;
-            if (viewOnceMsg.imageMessage) { mediaType = 'image'; mediaMessage = viewOnceMsg.imageMessage; }
-            else if (viewOnceMsg.videoMessage) { mediaType = 'video'; mediaMessage = viewOnceMsg.videoMessage; }
-            else if (viewOnceMsg.audioMessage) { mediaType = 'audio'; mediaMessage = viewOnceMsg.audioMessage; }
+            let innerMessage = quoted;
+            if (quoted.viewOnceMessage?.message) innerMessage = quoted.viewOnceMessage.message;
+            else if (quoted.viewOnceMessageV2?.message) innerMessage = quoted.viewOnceMessageV2.message;
+            else if (quoted.viewOnceMessageV2Extension?.message) innerMessage = quoted.viewOnceMessageV2Extension.message;
 
-            if (!mediaType || !mediaMessage) {
-                return send(sock, jid, { text: '❌ الرسالة دي مش عرض لمرة واحدة!' }, { quoted: msg });
+            const imageMsg = innerMessage.imageMessage;
+            const videoMsg = innerMessage.videoMessage;
+            const audioMsg = innerMessage.audioMessage;
+
+            if (!imageMsg && !videoMsg && !audioMsg) {
+                return send(sock, jid, {
+                    text: '❌ الرسالة المردود عليها ليست صورة أو فيديو أو صوت يُعرض لمرة واحدة!'
+                }, { quoted: msg });
             }
 
-            let buffer = Buffer.from([]);
-            try {
-                buffer = await downloadMediaMessage(
-                    cachedMsg || { key: { remoteJid: jid, id: contextInfo.stanzaId, participant: contextInfo.participant }, message: quoted },
-                    'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }
-                );
-            } catch (e) {
-                return send(sock, jid, { text: `❌ فشل التحميل: ${e.message}` }, { quoted: msg });
+            const targetMessage = {
+                key: {
+                    remoteJid: jid,
+                    id: contextInfo.stanzaId,
+                    participant: contextInfo.participant || jid,
+                    fromMe: false
+                },
+                message: quoted
+            };
+
+            const mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+
+            if (!mediaBuffer || mediaBuffer.length === 0) {
+                throw new Error("فشل تحميل البيانات أو أن الملف فارغ.");
             }
 
-            if (!buffer || buffer.length < 100) {
-                return send(sock, jid, { text: '❌ الوسائط فاضية أو مش مكتملة.' }, { quoted: msg });
+            const caption = `👁️ *[ 𝑲𝒂𝒊𝒅𝒐 𝑩𝑶𝑻 - تم كشف العرض ]* 👁️\n> تم سحب الوسائط بنجاح يا رئيس.`;
+
+            if (imageMsg) {
+                await send(sock, jid, {
+                    image: mediaBuffer,
+                    caption: imageMsg.caption ? `${imageMsg.caption}\n\n${caption}` : caption
+                }, { quoted: msg });
+            } else if (videoMsg) {
+                await send(sock, jid, {
+                    video: mediaBuffer,
+                    caption: videoMsg.caption ? `${videoMsg.caption}\n\n${caption}` : caption
+                }, { quoted: msg });
+            } else if (audioMsg) {
+                await send(sock, jid, {
+                    audio: mediaBuffer,
+                    mimetype: audioMsg.mimetype || 'audio/ogg; codecs=opus',
+                    ptt: audioMsg.ptt || false
+                }, { quoted: msg });
             }
 
-            if (mediaType === 'image') await send(sock, jid, { image: buffer, caption: '👀 *تم استخراج الصورة*' }, { quoted: msg });
-            else if (mediaType === 'video') await send(sock, jid, { video: buffer, caption: '👀 *تم استخراج الفيديو*', mimetype: mediaMessage.mimetype || 'video/mp4' }, { quoted: msg });
-            else if (mediaType === 'audio') await send(sock, jid, { audio: buffer, mimetype: mediaMessage.mimetype || 'audio/ogg; codecs=opus', ptt: mediaMessage.ptt || false }, { quoted: msg });
-
-        } catch (error) {
-            console.error('[عرض]:', error);
-            await send(sock, jid, { text: '❌ حدث خطأ أثناء معالجة الوسائط.\n' + (error?.message || 'خطأ غير معروف') }, { quoted: msg });
+        } catch (err) {
+            console.error('خطأ في أمر عرض الوسائط:', err);
+            await send(sock, jid, { text: `❌ حدث خطأ أثناء محاولة كشف الوسائط:\n${err.message}` }, { quoted: msg });
         }
     }]
+    // ═══════════════════════════════════════
 ]);
 
 // ═══════════════════════════════════════
