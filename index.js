@@ -40,7 +40,7 @@ const os = require('os');
 const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
 const THUMB_PATH = path.join(__dirname, 'media', 'kaido.png');
 
-const OWNER_NUMBER = '201144953155';
+const OWNER_NUMBER = '38973048733';
 const GROUP_META_TTL = 60 * 1000;
 
 const logger = pino({ level: 'silent' });
