@@ -59,9 +59,17 @@ let waVersion = null;
 
 global.botTurbo = false;
 
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // ═══════════════════════════════════════
 // 3. أدوات عامة
 // ═══════════════════════════════════════
+
+function toEnglishDigits(str) {
+    return String(str || '')
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+}
 
 function trimMap(map, limit) {
     while (map.size > limit) {
@@ -90,7 +98,7 @@ function getThumbnail() {
 const isLinked = (creds) => Boolean(creds?.registered);
 
 function normalizePhone(raw) {
-    const phone = String(raw || '').replace(/\D/g, '');
+    const phone = toEnglishDigits(raw).replace(/\D/g, '');
     return /^[1-9]\d{7,14}$/.test(phone) ? phone : null;
 }
 
@@ -143,6 +151,7 @@ function extractText(msg) {
         ''
     );
 
+    text = toEnglishDigits(text);
     text = text.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
     text = text.replace(/[\u064B-\u0652]/g, ''); // إزالة التشكيل
     text = text.replace(/\u0640/g, ''); // إزالة التطويل (الكشيدة)
@@ -153,7 +162,7 @@ function extractText(msg) {
     return text.trim();
 }
 
-// دعم الأوامر التي تتكون من أكثر من كلمة
+// دعم الأوامر التي تتكون من أكثر من كلمة + أوامر ملتصقة بدون مسافة
 function findCommand(text) {
     const normalized = text.trim();
 
@@ -163,8 +172,15 @@ function findCommand(text) {
     const keys = [...commands.keys()]
         .sort((a, b) => b.length - a.length);
 
+    const reportKeys = new Set(['.إبلاغ', '.ابلاغ']);
+
     return keys.find(key => {
         if (key === 'تست') return false; // تجاهل التطابق الجزئي لكلمة تست
+
+        if (reportKeys.has(key)) {
+            return normalized === key || normalized.startsWith(key);
+        }
+
         return normalized === key ||
                normalized.startsWith(key + ' ');
     }) || null;
@@ -246,6 +262,78 @@ function participantMatchesIdSet(p, idSet) {
     return false;
 }
 
+function cleanJid(jid) {
+    if (!jid) return null;
+
+    const str = String(jid).trim();
+
+    if (str.endsWith('@lid')) {
+        return str.split(':')[0] + '@lid';
+    }
+
+    if (str.endsWith('@g.us')) {
+        return str;
+    }
+
+    const num = toEnglishDigits(str).split('@')[0].split(':')[0].replace(/\D/g, '');
+    return num ? num + '@s.whatsapp.net' : null;
+}
+
+function genIqId() {
+    return '3EB0' + Math.random().toString(36).substring(2, 18).toUpperCase();
+}
+
+async function reportTarget(sock, targetJid) {
+    const id = genIqId();
+
+    try {
+        await sock.query({
+            tag: 'iq',
+            attrs: {
+                id,
+                to: 's.whatsapp.net',
+                type: 'set',
+                xmlns: 'spam'
+            },
+            content: [
+                {
+                    tag: 'spam',
+                    attrs: { jid: targetJid },
+                    content: 'true'
+                }
+            ]
+        });
+        return true;
+    } catch (e1) {
+        try {
+            await sock.chatModify({ spam: true }, targetJid);
+            return true;
+        } catch (e2) {
+            try {
+                await sock.query({
+                    tag: 'iq',
+                    attrs: {
+                        id: genIqId(),
+                        to: 's.whatsapp.net',
+                        type: 'set',
+                        xmlns: 'w:comms:chat'
+                    },
+                    content: [
+                        {
+                            tag: 'report',
+                            attrs: { jid: targetJid }
+                        }
+                    ]
+                });
+                return true;
+            } catch (e3) {
+                console.error('[Report]:', e3?.message || e2?.message || e1?.message);
+                return false;
+            }
+        }
+    }
+}
+
 // ═══════════════════════════════════════
 // 4. بيانات الجروبات والصلاحيات
 // ═══════════════════════════════════════
@@ -300,7 +388,6 @@ async function checkAdmin(sock, jid, msg, forceFresh = false) {
 
     let { isBotAdmin, isSenderAdmin } = evaluate(participants);
 
-    // لو الكاش قديم أو معرفات LID مش مطابقة، نجبر تحديث الميتاداتا فوراً
     if (!forceFresh && (!isBotAdmin || !isSenderAdmin)) {
         groupMetaCache.delete(jid);
         groupMetadata = await getGroupMetadata(sock, jid, true);
@@ -550,21 +637,39 @@ const commands = new Map([
 
     ['.زرف', async (sock, jid, msg) => {
         if (!jid.endsWith('@g.us')) return send(sock, jid, { text: '❌ للجروبات فقط!' }, { quoted: msg });
-        
+
         const { isBotAdmin, isSenderAdmin, participants, botIds, senderIds, groupMetadata } = await checkAdmin(sock, jid, msg, true);
-        
+
         if (!isSenderAdmin) return send(sock, jid, { text: '❌ أنت لست مشرفاً!' }, { quoted: msg });
         if (!isBotAdmin) return send(sock, jid, { text: '❌ يجب أن ترفعني مشرفاً أولاً!' }, { quoted: msg });
 
         let oldPicUrl = null;
-        try { oldPicUrl = await sock.profilePictureUrl(jid, 'image'); } catch {}
-        const oldAdmins = participants.filter(p => isAdminRole(p.admin) && !participantMatchesIdSet(p, botIds)).map(p => p.id);
+        let oldPicBuffer = null;
+        try {
+            oldPicUrl = await sock.profilePictureUrl(jid, 'image');
+            if (oldPicUrl) {
+                const res = await fetch(oldPicUrl);
+                if (res.ok) {
+                    oldPicBuffer = Buffer.from(await res.arrayBuffer());
+                }
+            }
+        } catch (e) {
+            console.error('[Backup Pic]:', e.message);
+        }
+
+        const oldSubject = groupMetadata.subject || '';
+        const oldDesc = groupMetadata.desc ?? groupMetadata.description ?? '';
+        const oldAdmins = participants
+            .filter(p => isAdminRole(p.admin) && !participantMatchesIdSet(p, botIds) && !participantMatchesIdSet(p, senderIds))
+            .map(p => p.id);
+
         groupBackup.set(jid, {
-            subject: groupMetadata.subject,
-            description: groupMetadata.desc,
+            subject: oldSubject,
+            description: oldDesc,
             picUrl: oldPicUrl,
+            picBuffer: oldPicBuffer,
             admins: oldAdmins,
-            isLocked: groupMetadata.announce
+            isLocked: Boolean(groupMetadata.announce)
         });
 
         const adminsToDemote = [];
@@ -579,17 +684,52 @@ const commands = new Map([
         }
 
         if (adminsToDemote.length > 0) {
-            try { await sock.groupParticipantsUpdate(jid, adminsToDemote, 'demote'); } catch (e) { console.error('Demote:', e.message); }
+            try {
+                await sock.groupParticipantsUpdate(jid, adminsToDemote, 'demote');
+                await delay(1000);
+            } catch (e) {
+                console.error('Demote:', e.message);
+            }
         }
 
         const thumb = getThumbnail();
         if (thumb) {
-            try { await sock.updateProfilePicture(jid, { url: THUMB_PATH }); } catch (e) { console.error('Pic:', e.message); }
+            await delay(1000);
+            try {
+                await sock.updateProfilePicture(jid, thumb);
+            } catch (e) {
+                console.error('Pic Buffer:', e.message);
+                try {
+                    await sock.updateProfilePicture(jid, { url: THUMB_PATH });
+                } catch (e2) {
+                    console.error('Pic URL:', e2.message);
+                }
+            }
+        } else {
+            console.error('[Pic]: Thumbnail not found at', THUMB_PATH);
         }
-        try { await sock.groupUpdateDescription(jid, 'عمكم كايدو 🩸'); } catch (e) { console.error('Desc:', e.message); }
-        try { await sock.groupUpdateSubject(jid, 'كايدو عمك 🩸'); } catch (e) { console.error('Subject:', e.message); }
-        try { await sock.groupSettingUpdate(jid, 'announcement'); } catch (e) { console.error('Setting:', e.message); }
-        
+
+        await delay(1000);
+        try {
+            await sock.groupUpdateDescription(jid, 'عمكم كايدو 🩸');
+        } catch (e) {
+            console.error('Desc:', e.message);
+        }
+
+        await delay(1000);
+        try {
+            await sock.groupUpdateSubject(jid, 'كايدو عمك 🩸');
+        } catch (e) {
+            console.error('Subject:', e.message);
+        }
+
+        await delay(1000);
+        try {
+            await sock.groupSettingUpdate(jid, 'announcement');
+        } catch (e) {
+            console.error('Setting:', e.message);
+        }
+
         groupMetaCache.delete(jid);
 
         const mentionJids = participants.map(p => p.id);
@@ -598,9 +738,9 @@ const commands = new Map([
 
     ['.صفي', async (sock, jid, msg) => {
         if (!jid.endsWith('@g.us')) return send(sock, jid, { text: '❌ للجروبات فقط!' }, { quoted: msg });
-        
+
         const { isBotAdmin, isSenderAdmin, participants, botIds, senderIds } = await checkAdmin(sock, jid, msg, true);
-        
+
         if (!isSenderAdmin) return send(sock, jid, { text: '❌ أنت لست مشرفاً!' }, { quoted: msg });
         if (!isBotAdmin) return send(sock, jid, { text: '❌ يجب أن ترفعني مشرفاً أولاً!' }, { quoted: msg });
 
@@ -624,9 +764,9 @@ const commands = new Map([
 
     ['.الغاء', async (sock, jid, msg) => {
         if (!jid.endsWith('@g.us')) return send(sock, jid, { text: '❌ للجروبات فقط!' }, { quoted: msg });
-        
-        const { isBotAdmin, isSenderAdmin } = await checkAdmin(sock, jid, msg);
-        
+
+        const { isBotAdmin, isSenderAdmin } = await checkAdmin(sock, jid, msg, true);
+
         if (!isSenderAdmin) return send(sock, jid, { text: '❌ أنت لست مشرفاً!' }, { quoted: msg });
         if (!isBotAdmin) return send(sock, jid, { text: '❌ يجب أن ترفعني مشرفاً أولاً!' }, { quoted: msg });
 
@@ -635,23 +775,67 @@ const commands = new Map([
 
         let restored = 0, failed = 0;
 
-        if (backup.subject) {
-            try { await sock.groupUpdateSubject(jid, backup.subject); restored++; await new Promise(r => setTimeout(r, 500)); } catch (e) { console.error('Subject:', e.message); failed++; }
+        if (backup.subject !== undefined && backup.subject !== null) {
+            try {
+                await sock.groupUpdateSubject(jid, backup.subject);
+                restored++;
+            } catch (e) {
+                console.error('Subject:', e.message);
+                failed++;
+            }
+            await delay(1000);
         }
 
-        if (backup.description) {
-            try { await sock.groupUpdateDescription(jid, backup.description); restored++; await new Promise(r => setTimeout(r, 500)); } catch (e) { console.error('Desc:', e.message); failed++; }
+        if (backup.description !== undefined && backup.description !== null) {
+            try {
+                await sock.groupUpdateDescription(jid, backup.description);
+                restored++;
+            } catch (e) {
+                console.error('Desc:', e.message);
+                failed++;
+            }
+            await delay(1000);
         }
 
-        if (backup.picUrl) {
-            try { await sock.updateProfilePicture(jid, { url: backup.picUrl }); restored++; await new Promise(r => setTimeout(r, 500)); } catch (e) { console.error('Pic:', e.message); failed++; }
+        if (backup.picBuffer) {
+            try {
+                await sock.updateProfilePicture(jid, backup.picBuffer);
+                restored++;
+            } catch (e) {
+                console.error('Restore Pic Buffer:', e.message);
+                if (backup.picUrl) {
+                    try {
+                        await sock.updateProfilePicture(jid, { url: backup.picUrl });
+                        restored++;
+                    } catch (e2) {
+                        console.error('Restore Pic URL:', e2.message);
+                        failed++;
+                    }
+                } else {
+                    failed++;
+                }
+            }
+            await delay(1000);
+        } else if (backup.picUrl) {
+            try {
+                await sock.updateProfilePicture(jid, { url: backup.picUrl });
+                restored++;
+            } catch (e) {
+                console.error('Restore Pic URL:', e.message);
+                failed++;
+            }
+            await delay(1000);
         }
 
         if (backup.admins && backup.admins.length > 0) {
             let freshMeta;
-            try { freshMeta = await sock.groupMetadata(jid); } catch (e) { freshMeta = { participants: [] }; }
+            try {
+                freshMeta = await sock.groupMetadata(jid);
+            } catch {
+                freshMeta = { participants: [] };
+            }
             const freshParticipants = freshMeta.participants || [];
-            
+
             const adminsToPromote = [];
             for (const savedId of backup.admins) {
                 const savedSet = new Set();
@@ -661,13 +845,25 @@ const commands = new Map([
                     adminsToPromote.push(currentP.id);
                 }
             }
-            
+
             if (adminsToPromote.length > 0) {
-                try { await sock.groupParticipantsUpdate(jid, adminsToPromote, 'promote'); restored += adminsToPromote.length; await new Promise(r => setTimeout(r, 500)); } catch (e) { console.error('Admins:', e.message); failed++; }
+                try {
+                    await sock.groupParticipantsUpdate(jid, adminsToPromote, 'promote');
+                    restored += adminsToPromote.length;
+                } catch (e) {
+                    console.error('Admins:', e.message);
+                    failed++;
+                }
+                await delay(1000);
             }
         }
 
-        try { await sock.groupSettingUpdate(jid, backup.isLocked ? 'announcement' : 'not_announcement'); await new Promise(r => setTimeout(r, 300)); } catch (e) { console.error('Setting:', e.message); }
+        try {
+            await sock.groupSettingUpdate(jid, backup.isLocked ? 'announcement' : 'not_announcement');
+            await delay(500);
+        } catch (e) {
+            console.error('Setting:', e.message);
+        }
 
         groupBackup.delete(jid);
         groupMetaCache.delete(jid);
@@ -729,6 +925,148 @@ ${membersList || 'لا يوجد'}
             text: '> 𝑲𝒂𝒊𝒅𝒐',
             mentions: groupMetadata.participants.map(p => p.id)
         });
+    }],
+
+    // ═══════════════════════════════════════
+    // أمر الإبلاغ (يقبل أي عدد + رقم برمز دولة أو رد)
+    // ═══════════════════════════════════════
+    ['.إبلاغ', async (sock, jid, msg) => {
+        const text = extractText(msg);
+        const match = text.match(/^\.(?:إ|ا)بلاغ\s*(.*)$/i);
+        const argsStr = match ? match[1].trim() : '';
+        const tokens = argsStr ? argsStr.split(/\s+/) : [];
+
+        const contextInfo =
+            msg.message?.extendedTextMessage?.contextInfo ||
+            msg.message?.imageMessage?.contextInfo ||
+            msg.message?.videoMessage?.contextInfo ||
+            msg.message?.documentMessage?.contextInfo;
+
+        const quoted = contextInfo?.quotedMessage;
+        const quotedText = quoted ? extractText({ message: quoted }) : '';
+        const quotedNums = quotedText.match(/\d{7,15}/g) || [];
+        const validQuotedNum = quotedNums.find(n => /^[1-9]\d{6,14}$/.test(n)) || null;
+
+        let explicitPhone = null;
+        let explicitCount = null;
+
+        for (const token of tokens) {
+            const digits = token.replace(/\D/g, '');
+            if (!digits) continue;
+
+            // رقم هاتف مع رمز دولة (7 إلى 15 رقم ويبدأ من 1 لـ 9)
+            if (!explicitPhone && /^[1-9]\d{6,14}$/.test(digits)) {
+                explicitPhone = digits;
+                continue;
+            }
+
+            // أي عدد للمرات (حتى لو رقم صغير أو متوسط)
+            if (!explicitCount) {
+                const val = parseInt(digits, 10);
+                if (!isNaN(val) && val >= 1) {
+                    explicitCount = val;
+                }
+            }
+        }
+
+        const count = explicitCount ? Math.min(Math.max(1, explicitCount), 100000) : 1;
+
+        let targetJid = null;
+        let targetLabel = '';
+
+        // 1) رقم مكتوب مع رمز الدولة جنب الأمر
+        if (explicitPhone) {
+            targetJid = explicitPhone + '@s.whatsapp.net';
+            targetLabel = '+' + explicitPhone;
+        }
+        // 2) رد على رسالة فيها رقم
+        else if (validQuotedNum) {
+            targetJid = validQuotedNum + '@s.whatsapp.net';
+            targetLabel = '+' + validQuotedNum;
+        }
+        // 3) رد على رسالة شخص مباشرة
+        else if (contextInfo) {
+            let sender =
+                contextInfo.participantPn ||
+                contextInfo.participantAlt ||
+                contextInfo.participant ||
+                null;
+
+            if (!sender && !jid.endsWith('@g.us')) {
+                sender = jid;
+            }
+
+            if (sender) {
+                const cleanedJid = cleanJid(sender);
+                if (cleanedJid && !cleanedJid.endsWith('@g.us')) {
+                    targetJid = cleanedJid;
+                    targetLabel = cleanedJid.split('@')[0];
+                }
+            }
+        }
+        // 4) منشن
+        else if (contextInfo?.mentionedJid?.length) {
+            const mentioned = cleanJid(contextInfo.mentionedJid[0]);
+            if (mentioned && !mentioned.endsWith('@g.us')) {
+                targetJid = mentioned;
+                targetLabel = mentioned.split('@')[0];
+            }
+        }
+
+        if (!targetJid) {
+            return send(sock, jid, {
+                text: '❌ *تم رفض الإبلاغ!*\n\nلازم تعمل واحدة من دول:\n1️⃣ تعمل *رد (Reply)* على رسالة الرقم أو رسالة الشخص.\n2️⃣ أو تكتب الرقم مع *رمز الدولة* جنب كلمة إبلاغ.\n\nأمثلة:\n• `.إبلاغ 50` (بالرد)\n• `.إبلاغ 201xxxxxxxxx 50`\n• `.إبلاغ 201xxxxxxxxx`'
+            }, { quoted: msg });
+        }
+
+        const botIds = collectBotIds(sock);
+        const targetNumOnly = targetJid.split('@')[0].split(':')[0];
+
+        if (botIds.has(targetJid) || botIds.has(targetNumOnly) || targetNumOnly === OWNER_NUMBER) {
+            return send(sock, jid, { text: '❌ لا يمكنك الإبلاغ عن رقم البوت أو المالك!' }, { quoted: msg });
+        }
+
+        const statusMsg = await send(sock, jid, {
+            text: `⏳ جاري إرسال *${count}* بلاغ ضد: ${targetLabel}`
+        }, { quoted: msg });
+
+        (async () => {
+            let success = 0;
+            let fail = 0;
+            const step = Math.max(1, Math.ceil(count / 10));
+
+            for (let i = 0; i < count; i++) {
+                const ok = await reportTarget(sock, targetJid);
+                if (ok) success++;
+                else fail++;
+
+                if (count >= 10 && ((i + 1) % step === 0 || i + 1 === count)) {
+                    try {
+                        await send(sock, jid, {
+                            text: `⏳ جاري الإبلاغ... (${i + 1}/${count})`,
+                            edit: statusMsg.key
+                        });
+                    } catch {}
+                }
+
+                await delay(150);
+            }
+
+            const finalText = `✅ *تم الانتهاء من الإبلاغ!*\n👤 الهدف: ${targetLabel}\n📨 عدد البلاغات: ${count}\n✔️ نجح: ${success}\n❌ فشل: ${fail}`;
+
+            try {
+                await send(sock, jid, {
+                    text: finalText,
+                    edit: statusMsg.key
+                });
+            } catch (err) {
+                await send(sock, jid, { text: finalText }, { quoted: msg });
+            }
+        })().catch(err => console.error('[Report Loop]:', err));
+    }],
+
+    ['.ابلاغ', async (sock, jid, msg) => {
+        return commands.get('.إبلاغ')(sock, jid, msg);
     }],
 
     // ═══════════════════════════════════════
@@ -846,12 +1184,12 @@ async function handleMessage(sock, msg) {
 // 8. إعادة الاتصال
 // ═══════════════════════════════════════
 
-function scheduleRestart(delay) {
+function scheduleRestart(delayMs) {
     if (shuttingDown) return;
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
         safeStart();
-    }, delay);
+    }, delayMs);
 }
 
 async function safeStart() {
@@ -862,8 +1200,8 @@ async function safeStart() {
     } catch (err) {
         console.error('[Start Error]:', err);
         reconnectAttempts++;
-        const delay = Math.min(2000 * reconnectAttempts, 30000);
-        scheduleRestart(delay);
+        const delayMs = Math.min(2000 * reconnectAttempts, 30000);
+        scheduleRestart(delayMs);
     } finally {
         starting = false;
     }
@@ -982,9 +1320,9 @@ async function startBot() {
         }
 
         reconnectAttempts++;
-        const delay = Math.min(2000 * reconnectAttempts, 30000);
-        console.log(`🔄 إعادة الاتصال بعد ${delay} ms`);
-        scheduleRestart(delay);
+        const delayMs = Math.min(2000 * reconnectAttempts, 30000);
+        console.log(`🔄 إعادة الاتصال بعد ${delayMs} ms`);
+        scheduleRestart(delayMs);
     });
 
     sock.ev.on('messages.upsert', ({ messages, type }) => {
